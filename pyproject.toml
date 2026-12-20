@@ -1,0 +1,21 @@
+[project]
+name = "skill-reviewer"
+version = "0.1.0"
+description = "A tiny skill-using code review agent, built to see how the harness works"
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=0.2",
+    "openai>=1.40",
+    "httpx>=0.27",
+    "pydantic>=2.14.4",
+]
+
+[project.scripts]
+review = "skill_reviewer.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skill_reviewer"]

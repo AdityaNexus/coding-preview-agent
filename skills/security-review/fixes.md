@@ -1,0 +1,4 @@
+- SQL: use placeholders: cursor.execute("SELECT * FROM u WHERE name = ?", (name,))
+- eval: use ast.literal_eval or json.loads
+- shell=True: pass a list: subprocess.run(["ping", "-c", "1", host])
+- Secrets: read from environment variables
