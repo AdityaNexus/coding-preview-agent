@@ -60,7 +60,7 @@ def build_graph(client , toolbox : Toolbox , counter : TokenCounter , trace_dir 
     def model_node(state : State):
         step = state["step"] + 1
         request = {"model": "local", "messages": state["messages"], "tools": SCHEMAS,
-                   "temperature": 0.1, "max_tokens": 300,
+                   "temperature": 0.1, "max_tokens": 3000,  
                    "stop": ["[END_OF_TEXT]", "<|im_end|>", "<|endoftext|>"]}
         
         log(f"\n[step {step}] sending {len(state['messages'])} messages, "
