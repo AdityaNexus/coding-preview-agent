@@ -2,3 +2,5 @@
 - eval: use ast.literal_eval or json.loads
 - shell=True: pass a list: subprocess.run(["ping", "-c", "1", host])
 - Secrets: read from environment variables
+- Paths: resolve the path and check it stays inside the base folder before opening it
+- Tokens: use secrets.token_hex() instead of random

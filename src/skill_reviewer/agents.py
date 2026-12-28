@@ -1,73 +1,107 @@
-"""The harness: a LangGraph loop  context -> model -> tools -> context ..."""
-import json
+"""The harness: a LangGraph loop that reviews ONE file at a time.
 
+    start_file -> context -> model -> tools -> context -> model ... -> end_file -> start_file ...
+
+Every file starts with a fresh, small context (system skill + that file). Findings are kept in
+the state, outside the model's context. So the context never grows with the number of files:
+1 file or 1000 files cost the same per file.
+"""
+import json
 from pathlib import Path
 from typing import TypedDict
 
-from langgraph.graph import END ,START , StateGraph
-from .context import compact , TokenCounter
-from .skills import Skill , discover , catlog
-from .tools import SCHEMAS, Toolbox, extract_tool_call
+from langgraph.graph import END, START, StateGraph
+from openai import APIStatusError
+
+from .context import TokenCounter, compact
+from .skills import catalog, system_text
+from .tools import SCHEMAS, Toolbox, extract_tool_call, render_page
+from .skills import catalog, recommended, system_text
 
 MARK = "[harness] "
-
-SYSTEM = """You are a code review agent. You work only through tools.
-
-SKILLS (only names and descriptions are shown; call load_skill to get instructions):
-{catalog}
-
-How to work:
-1. load_skill for EVERY skill listed above, before reading code.
-2. read_file one file at a time.
-3. add_finding for each real problem. Copy the exact line from read_file into `code`.
-4. When every file is reviewed, call finish.
-Reply with a tool call only. Never write explanations or lists.
-Never invent line numbers or code you have not read."""
+ERR_STREAK_LIMIT = 6  # this many tool errors in a row: give up on the file
 
 
 class State(TypedDict):
-    messages: list
-    findings: list
-    skills_loaded: list
-    reviewed: list
-    read_upto: dict
-    summary: str
-    done: bool
-    step: int
-    stalls : int
+    files: list          # every file to review, in order
+    index: int           # which file we are on
+    messages: list       # the model's context: THIS file only
+    findings: list       # all findings, all files (outside the model's context)
+    skills_loaded: list  # skills loaded for this file
+    skills_by_file: dict
+    read_upto: int       # last line of this file the model has seen
+    status: dict         # path -> how its review ended
+    summary: dict        # path -> the model's one-line summary
+    file_done: bool      # this file is finished (or given up on)
+    unit_result: str     # why it ended; "reviewed" or a reason
+    step: int            # model calls in the whole run
+    unit_step: int       # model calls for this file
+    stalls: int          # replies without a tool call, in a row
+    err_streak: int      # tool errors in a row
+    fail_counts: dict    # how often each failing call was tried
+    challenged: bool     # empty-review challenge already used for this file
+    done: bool           # the whole run is over
 
 
+def initial_state(files: list[str]) -> State:
+    return State(files=files, index=0, messages=[], findings=[], skills_loaded=[],
+                 skills_by_file={}, read_upto=0, status={}, summary={}, file_done=False,
+                 unit_result="", step=0, unit_step=0, stalls=0, err_streak=0, fail_counts={},
+                 challenged=False, done=False)
 
-def initial_state(files: list[str],skills : dict)->State:
-    return State(
-        messages = [
-            {"role" : "system" , "content" : SYSTEM.format(catalog = catlog(skills))},
-            {"role" : "user"  , "content" : "Review these files:\n" + "\n".join(files)},
-        ],
-        findings = [], skills_loaded = [], reviewed = [], read_upto = {}, summary = "", done = False, step = 0,stalls = 0,
-    )
 
-def build_graph(client , toolbox : Toolbox , counter : TokenCounter , trace_dir : Path ,
-                budget : int , max_steps : int , log =print):
-    def context_node(state : State):
-        messages , dropped = compact(state["messages"],counter , budget)
+def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, trace_dir: Path,
+                budget: int, max_steps: int, steps_per_file: int, max_tokens: int = 800, log=print,temperature: float = 0.1):
+    notes = {"hint": ""}  # message for the next nudge, set when the server rejects a reply
+    system = {"role": "system", "content":
+              "You are a code review agent. You work only through tools.\n\n" + system_text(skills)}
+
+    def out_of_steps(state: State) -> bool:
+        return state["unit_step"] >= steps_per_file or state["step"] >= max_steps
+
+    def start_file_node(state: State):
+        path = state["files"][state["index"]]
+        lines = toolbox.lines(state)
+        page, end = render_page(path, lines, 1)
+        log(f"\n=== File {state['index'] + 1}/{len(state['files'])}: {path} ({len(lines)} lines) ===")
+        rec = recommended(skills, path, "\n".join(lines))
+        rec_line = ("Recommended for this file: "
+                    + ", ".join(f"{n} (it uses `{t}`)" for n, t in rec.items()) + ".\n") if rec else ""
+        task = (f"Review the file `{path}` ({len(lines)} lines).\n\n"
+                f"Skills you can load for this file:\n{catalog(skills, path)}\n{rec_line}\n{page}")
+        return {"messages": [system, {"role": "user", "content": task}], "skills_loaded": [],
+                "read_upto": end, "file_done": False, "unit_result": "", "unit_step": 0,
+                "stalls": 0, "err_streak": 0, "fail_counts": {}, "challenged": False}
+
+    def context_node(state: State):
+        messages, dropped = compact(state["messages"], counter, budget)
         if dropped:
-            log(f" context: compacted {dropped} tool outputs to save tokens")
+            log(f"   context: compacted {dropped} old file read(s)")
+        return {"messages": messages}
 
-        return {"messages" : messages}
-
-
-    def model_node(state : State):
-        step = state["step"] + 1
+    def model_node(state: State):
+        step, unit_step = state["step"] + 1, state["unit_step"] + 1
         request = {"model": "local", "messages": state["messages"], "tools": SCHEMAS,
-                   "temperature": 0.1, "max_tokens": 3000,  
+                   "temperature": temperature, "max_tokens": max_tokens,
                    "stop": ["[END_OF_TEXT]", "<|im_end|>", "<|endoftext|>"]}
-        
         log(f"\n[step {step}] sending {len(state['messages'])} messages, "
-            f"`{counter.count(state['messages'])} tokens, (+token schemas)")
-
-        response = client.chat.completions.create(**request)
+            f"~{counter.count(state['messages'])} tokens (+ tool schemas)")
+        try:
+            response = client.chat.completions.create(**request)
+        except APIStatusError as e:
+            if e.status_code == 500 and "tool call" in str(e.message).lower():
+                log("   server could not parse the tool call (probably cut off) -> asking again")
+                notes["hint"] = ("Your last tool call was cut off or was not valid JSON. "
+                                 "Call the tool again and keep `issue` and `fix` under 15 words.")
+                return {"messages": state["messages"] + [{"role": "assistant", "content": ""}],
+                        "step": step, "unit_step": unit_step}
+            # e.g. the file page does not fit the context: skip this file, carry on with the next
+            reason = f"server error {e.status_code}: {str(e.message)[:80]}"
+            log(f"   {reason} -> skipping this file")
+            return {"step": step, "unit_step": unit_step, "file_done": True,
+                    "unit_result": f"skipped: {reason}"}
         msg = response.choices[0].message
+
         reply = {"role": "assistant", "content": msg.content or ""}
         if msg.tool_calls:
             reply["tool_calls"] = [{"id": c.id, "type": "function", "function": {
@@ -80,14 +114,19 @@ def build_graph(client , toolbox : Toolbox , counter : TokenCounter , trace_dir 
                 reply["content"] = ""
                 reply["tool_calls"] = [{"id": f"call_{step}", "type": "function", "function": {
                     "name": found[0], "arguments": json.dumps(found[1])}}]
-        (trace_dir / f"step_{step}.json").write_text(json.dumps({"request": request, "response": response.model_dump()},
-         indent=2, ensure_ascii=False), encoding="utf-8")
+
+        # The most useful file for learning: exactly what went in and came out.
+        (trace_dir / f"step_{step:03}.json").write_text(json.dumps(
+            {"file": state["files"][state["index"]], "request": request, "response": reply,
+             "thinking": getattr(msg, "reasoning_content", None),
+             "finish_reason": response.choices[0].finish_reason,
+             "usage": response.usage.model_dump() if response.usage else None},
+            indent=2, ensure_ascii=False), encoding="utf-8")
         if response.usage:
             log(f"   server counted: {response.usage.prompt_tokens} prompt, "
                 f"{response.usage.completion_tokens} output tokens")
-            return {"messages": state["messages"] + [reply], "step": step,
+        return {"messages": state["messages"] + [reply], "step": step, "unit_step": unit_step,
                 "stalls": 0 if reply.get("tool_calls") else state["stalls"]}
-
 
     def tools_node(state: State):
         working = {k: (v.copy() if isinstance(v, (list, dict)) else v) for k, v in state.items()}
@@ -100,72 +139,108 @@ def build_graph(client , toolbox : Toolbox , counter : TokenCounter , trace_dir 
             except json.JSONDecodeError:
                 result = "ERROR: arguments were not valid JSON. Try again."
             log(f"   tool: {name}({raw[:90]}) -> {result.splitlines()[0][:80] if result else ''}")
+            working["err_streak"] = working["err_streak"] + 1 if result.startswith("ERROR") else 0
             working["messages"].append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result})
+        if working["err_streak"] >= ERR_STREAK_LIMIT and not working["file_done"]:
+            log(f"   {ERR_STREAK_LIMIT} tool errors in a row -> giving up on this file")
+            working["file_done"], working["unit_result"] = True, "skipped: repeated tool errors"
         return working
-            
+
     def nudge_node(state: State):
-        left = [f for f in toolbox.files if f not in state["reviewed"]]
-        todo = toolbox.missing_skills(state)
+        path = state["files"][state["index"]]
+        unread = state["read_upto"] < len(toolbox.lines(state))
+        mine = [f for f in state["findings"] if f["path"] == path]
         stalls = state["stalls"] + 1
         last = state["messages"][-1]
         log(f"   model said: {' '.join(last['content'].split())[:120]!r}")
 
+        # Remove silent replies and our earlier nudges so the model cannot copy the pattern.
         msgs = list(state["messages"])
         while msgs and (
                 (msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls")
-                and not msgs[-1]["content"].strip())
+                 and not msgs[-1]["content"].strip())
                 or (msgs[-1]["role"] == "user" and msgs[-1]["content"].startswith(MARK))):
             msgs.pop()
 
         if stalls >= 4:
-            log("   model keeps answering without a tool call -> giving up")
-            return {"messages": msgs, "stalls": stalls}
-        if stalls >= 2 and not todo and not left and state["findings"] and not last["content"].strip():
-            log("   model has nothing more to add -> finishing")
-            return {"messages": msgs, "stalls": stalls, "done": True,
-                    "summary": "Review ended: the agent reported nothing further."}
+            log("   model keeps answering without a tool call -> giving up on this file")
+            return {"messages": msgs, "stalls": stalls, "file_done": True,
+                    "unit_result": "skipped: the model kept answering without a tool call"}
+        if stalls >= 2 and state["skills_loaded"] and not unread and not last["content"].strip():
+            log("   model has nothing more to add -> finishing this file")
+            return {"messages": msgs, "stalls": stalls, "file_done": True,
+                    "unit_result": "reviewed" if mine else
+                    "reviewed (no findings; the model went silent)"}
 
         if msgs and msgs[-1]["role"] == "tool" and msgs[-1]["content"].startswith("ERROR"):
             text = (f"Your last tool call failed: {msgs[-1]['content'][:300]} "
                     "Fix it and call the tool again. Reply with the tool call only.")
-        elif todo:
-            text = ("You must call a tool. Next step: call load_skill for each of these skills: "
-                    f"{', '.join(todo)}. Reply with the tool call only.")
-        elif left:
-            text = (f"You must call a tool. Next step: call read_file for: {', '.join(left)}. "
-                    "Reply with the tool call only.")
-        elif not state["findings"]:
-            text = ("You have read the file. Call add_finding now for the most serious problem "
-                    "you can see. Make one tool call only. No explanation, no list.")
+        elif not state["skills_loaded"]:
+            text = ("You must call a tool. Next step: call load_skill for the skills that fit this "
+                    f"file: {toolbox.skill_names(state)}. Reply with the tool call only.")
+        elif unread:
+            text = (f"You must call a tool. Next step: call read_file with "
+                    f"start_line={state['read_upto'] + 1}. Reply with the tool call only.")
+        elif not mine:
+            text = ("If this file has a real problem, call add_finding for it (one tool call, no "
+                    "explanation). If the file is correct, call finish.")
         else:
             text = ("If there is another problem, call add_finding for it. "
                     "If there is none, call finish now.")
+        if notes["hint"]:
+            text = notes["hint"] + " " + text
+            notes["hint"] = ""
         log("   model answered without a tool call -> nudging")
         return {"messages": msgs + [{"role": "user", "content": MARK + text}], "stalls": stalls}
 
-    def after_nudge(state: State):
-        return END if state["done"] or state["stalls"] >= 4 else "context"
+    def end_file_node(state: State):
+        path = state["files"][state["index"]]
+        if state["unit_result"]:
+            result = state["unit_result"]
+        elif state["step"] >= max_steps:
+            result = "not finished: total step limit reached"
+        else:
+            result = f"not finished: step limit for one file reached ({steps_per_file})"
+        status = {**state["status"], path: result}
+        names = sorted({k.split(":")[1] for k in state["skills_loaded"]})
+        used = {**state["skills_by_file"], path: names}
+        index = state["index"] + 1
+        out_of_total = state["step"] >= max_steps
+        if out_of_total:
+            for rest in state["files"][index:]:
+                status[rest] = "not reviewed: total step limit reached"
+        n = sum(1 for f in state["findings"] if f["path"] == path)
+        log(f"   -> {path}: {result}, {n} finding(s)")
+        return {"status": status, "skills_by_file": used, "index": index,
+                "done": index >= len(state["files"]) or out_of_total}
 
-
-    def after_model(state : State):
+    def after_model(state: State):
+        if state["file_done"]:
+            return "end_file"
         if state["messages"][-1].get("tool_calls"):
             return "tools"
-        return "nudge" if state["step"] < max_steps else END
+        return "end_file" if out_of_steps(state) else "nudge"
 
     def after_tools(state: State):
-        return END if state["done"] or state["step"] >= max_steps else "context"
+        return "end_file" if state["file_done"] or out_of_steps(state) else "context"
 
+    def after_nudge(state: State):
+        return "end_file" if state["file_done"] or out_of_steps(state) else "context"
+
+    def after_end(state: State):
+        return END if state["done"] else "start_file"
 
     graph = StateGraph(State)
-    graph.add_node("context", context_node)
-    graph.add_node("model" , model_node)
-    graph.add_node("tools", tools_node)
-    graph.add_node("nudge", nudge_node)
-    graph.add_edge(START , "context")
+    for name, fn in [("start_file", start_file_node), ("context", context_node),
+                     ("model", model_node), ("tools", tools_node), ("nudge", nudge_node),
+                     ("end_file", end_file_node)]:
+        graph.add_node(name, fn)
+    graph.add_edge(START, "start_file")
+    graph.add_edge("start_file", "context")
     graph.add_edge("context", "model")
-    graph.add_conditional_edges("model", after_model , ["tools", "nudge", END])
-    graph.add_conditional_edges("tools", after_tools , ["context", END])
-    graph.add_conditional_edges("nudge", after_nudge, ["context", END])
+    graph.add_conditional_edges("model", after_model, ["tools", "nudge", "end_file"])
+    graph.add_conditional_edges("tools", after_tools, ["context", "end_file"])
+    graph.add_conditional_edges("nudge", after_nudge, ["context", "end_file"])
+    graph.add_conditional_edges("end_file", after_end, ["start_file", END])
     return graph.compile()
-    

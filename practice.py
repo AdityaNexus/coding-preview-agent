@@ -10,3 +10,12 @@ print(lines)
 
 
 print(__file__)
+from pathlib import Path
+path  = Path("practice/kill.md")
+print(path)
+text = path.read_text(encoding="utf-8")
+print(text)
+
+splitt = text.splitlines('---')
+
+print(splitt)

@@ -8,5 +8,13 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local output and practice files
+/out/
+/out4t1/
+/out_qwen/
+/practice/
+/practice.py
+
 sample/
 README.md
