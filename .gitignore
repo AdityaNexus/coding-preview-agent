@@ -13,8 +13,9 @@ wheels/
 /out/
 /out4t1/
 /out_qwen/
+/out4n1/
 /practice/
 /practice.py
-
+score_keys.py
 sample/
 README.md

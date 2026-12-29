@@ -42,8 +42,8 @@ class AddFinding(BaseModel):
     path: str = Field("", description="leave empty: it is always the current file")
     line: int = Field(description="the line with the mistake itself, not the def or class line above it")
     severity: Literal["high", "medium", "low"]
-    issue: str
-    fix: str
+    issue: str = Field(description="one short sentence, under 15 words")
+    fix: str = Field(description="one short sentence, under 15 words")
     code: str = Field(description="The exact source line with the mistake, copied from the file, without its line number")
 
     @field_validator("severity", mode="before")
@@ -91,7 +91,8 @@ def code_matches(code: str, actual: str) -> bool:
     for part in code.splitlines():
         part = norm(re.sub(r"^\s*\d+\s*\|\s?", "", part))
         if part:
-            return part in norm(actual)
+            real = norm(actual)
+            return part in real and len(part) * 5 >= len(real) * 3
     return False
 
 
@@ -115,7 +116,7 @@ def extract_tool_call(text: str):
             obj, _ = decoder.raw_decode(text[i:])
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and obj.get("name") in TOOLS:
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"] in TOOLS:
             args = obj.get("arguments", obj.get("parameters", {}))
             if isinstance(args, str):
                 try:
@@ -124,6 +125,9 @@ def extract_tool_call(text: str):
                     return None
             if isinstance(args, dict):
                 return obj["name"], args
+    name = text.strip(" \t\r\n\v\f'\"`[](){}<>").lower()
+    if name in TOOLS and not any(field.is_required() for field in TOOLS[name].model_fields.values()):
+        return name, {}
     return None
 
 

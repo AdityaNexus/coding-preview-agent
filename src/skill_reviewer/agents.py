@@ -170,7 +170,7 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
         if stalls >= 2 and state["skills_loaded"] and not unread and not last["content"].strip():
             log("   model has nothing more to add -> finishing this file")
             return {"messages": msgs, "stalls": stalls, "file_done": True,
-                    "unit_result": "reviewed" if mine else
+                    "unit_result": "incomplete: the model went silent after saving findings" if mine else
                     "reviewed (no findings; the model went silent)"}
 
         if msgs and msgs[-1]["role"] == "tool" and msgs[-1]["content"].startswith("ERROR"):
