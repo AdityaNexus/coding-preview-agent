@@ -7,13 +7,16 @@ the state, outside the model's context. So the context never grows with the numb
 1 file or 1000 files cost the same per file.
 """
 import json
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from openai import APIStatusError
+from openai import APIConnectionError, APIStatusError
 
 from .context import TokenCounter, compact
+from .providers import LOCAL_PARAMS, error_details
 from .skills import catalog, system_text
 from .tools import SCHEMAS, Toolbox, extract_tool_call, render_page
 from .skills import catalog, recommended, system_text
@@ -26,6 +29,7 @@ class State(TypedDict):
     files: list          # every file to review, in order
     index: int           # which file we are on
     messages: list       # the model's context: THIS file only
+    signature_fallback: bool
     model_name: str
     rejected: list
     findings: list       # all findings, all files (outside the model's context)
@@ -53,7 +57,10 @@ def initial_state(files: list[str]) -> State:
 
 
 def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, trace_dir: Path,
-                budget: int, max_steps: int, steps_per_file: int, max_tokens: int = 800, log=print,temperature: float = 0.1):
+                budget: int, max_steps: int, steps_per_file: int, max_tokens: int = 800, log=print,temperature: float = 0.1,
+                model="local", request_params=None, preload_skills=False, min_interval=0):
+    next_request = 0.0
+    gemini = getattr(getattr(client, "base_url", None), "host", None) == "generativelanguage.googleapis.com"
     notes = {"hint": ""}  # message for the next nudge, set when the server rejects a reply
     system = {"role": "system", "content":
               "You are a code review agent. You work only through tools.\n\n" + system_text(skills)}
@@ -71,7 +78,19 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
                     + ", ".join(f"{n} (it uses `{t}`)" for n, t in rec.items()) + ".\n") if rec else ""
         task = (f"Review the file `{path}` ({len(lines)} lines).\n\n"
                 f"Skills you can load for this file:\n{catalog(skills, path)}\n{rec_line}\n{page}")
-        return {"messages": [system, {"role": "user", "content": task}], "skills_loaded": [],
+        loaded = []
+        prompt = system
+        if preload_skills:
+            content = system["content"]
+            for name, skill in skills.items():
+                if skill.always:
+                    loaded.append(f"skill:{name}:SKILL.md")
+                elif skill.applies and skill.matches(path):
+                    body = toolbox.run("load_skill", {"name": name}, {**state, "skills_loaded": loaded})
+                    if not body.startswith("ERROR"):
+                        content += f"\n\nAlready loaded: {name}. Do not reload it.\n{body}"
+            prompt = {"role": "system", "content": content}
+        return {"messages": [prompt, {"role": "user", "content": task}], "skills_loaded": loaded,
                 "read_upto": end, "file_done": False, "unit_result": "", "unit_step": 0,
                 "stalls": 0, "err_streak": 0, "fail_counts": {}, "challenged": False}
 
@@ -82,23 +101,56 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
         return {"messages": messages}
 
     def model_node(state: State):
+        nonlocal next_request
         step, unit_step = state["step"] + 1, state["unit_step"] + 1
-        request = {"model": "local", "messages": state["messages"], "tools": SCHEMAS,
+        request = {"model": model, "messages": state["messages"], "tools": SCHEMAS,
                    "temperature": temperature, "max_tokens": max_tokens,
-                   "stop": ["[END_OF_TEXT]", "<|im_end|>", "<|endoftext|>"]}
+                   **(LOCAL_PARAMS if request_params is None else request_params)}
         log(f"\n[step {step}] sending {len(state['messages'])} messages, "
             f"~{counter.count(state['messages'])} tokens (+ tool schemas)")
-        try:
-            response = client.chat.completions.create(**request)
-        except APIStatusError as e:
-            if e.status_code == 500 and "tool call" in str(e.message).lower():
+        for attempt in range(3):
+            delay = next_request - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            next_request = time.monotonic() + min_interval
+            try:
+                response = client.chat.completions.create(**request)
+                error = None
+                break
+            except (APIStatusError, APIConnectionError) as exc:
+                http = getattr(exc, "response", None)
+                error = error_details(http) if http is not None else getattr(exc.__cause__, "safe_error", None)
+                if not error:
+                    raise
+                (trace_dir / f"step_{step:03}.json").write_text(json.dumps(
+                    {"file": toolbox.current(state), "error": error}, indent=2), encoding="utf-8")
+                if error["status_code"] != 429 or attempt == 2 or step >= max_steps or unit_step >= steps_per_file:
+                    break
+                raw = http.headers.get("Retry-After", "10").strip() if http is not None else "10"
+                try:
+                    if raw.replace(".", "", 1).isdigit():
+                        wait = float(raw)
+                    else:
+                        wait = parsedate_to_datetime(raw).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    wait = 10
+                next_request = max(next_request, time.monotonic() + wait)
+                step, unit_step = step + 1, unit_step + 1
+                log(f"   HTTP 429: retry {attempt + 1}/2 at step {step}")
+        if error:
+            reason = f"server error {error['status_code']}: {error['message']}"
+            if error["status_code"] == 429:
+                notes.pop("retry_error", None)
+                return {"step": step, "unit_step": unit_step, "file_done": True,
+                        "unit_result": "stopped: rate limit", "done": True}
+            if error["status_code"] == 500 and "tool call" in error["message"].lower():
+                notes["retry_error"] = reason
                 log("   server could not parse the tool call (probably cut off) -> asking again")
                 notes["hint"] = ("Your last tool call was cut off or was not valid JSON. "
                                  "Call the tool again and keep `issue` and `fix` under 15 words.")
                 return {"messages": state["messages"] + [{"role": "assistant", "content": ""}],
                         "step": step, "unit_step": unit_step}
             # e.g. the file page does not fit the context: skip this file, carry on with the next
-            reason = f"server error {e.status_code}: {str(e.message)[:80]}"
             log(f"   {reason} -> skipping this file")
             return {"step": step, "unit_step": unit_step, "file_done": True,
                     "unit_result": f"skipped: {reason}"}
@@ -109,6 +161,9 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
             reply["tool_calls"] = [{"id": c.id, "type": "function", "function": {
                 "name": c.function.name, "arguments": c.function.arguments}}
                 for c in msg.tool_calls]
+            for saved, original in zip(reply["tool_calls"], msg.tool_calls):
+                if getattr(original, "extra_content", None) is not None:
+                    saved["extra_content"] = original.extra_content
         else:  # the model may have written the call as plain text
             found = extract_tool_call(reply["content"])
             if found:
@@ -116,6 +171,15 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
                 reply["content"] = ""
                 reply["tool_calls"] = [{"id": f"call_{step}", "type": "function", "function": {
                     "name": found[0], "arguments": json.dumps(found[1])}}]
+
+        fallback = state.get("signature_fallback", False)
+        if gemini:
+            for call in reply.get("tool_calls", []):
+                extra = call.setdefault("extra_content", {})
+                google = extra["google"] = extra.get("google") or {}
+                if not google.get("thought_signature"):
+                    google["thought_signature"] = "skip_thought_signature_validator"
+                    fallback = True
 
         # The most useful file for learning: exactly what went in and came out.
         (trace_dir / f"step_{step:03}.json").write_text(json.dumps(
@@ -128,6 +192,7 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
             log(f"   server counted: {response.usage.prompt_tokens} prompt, "
                 f"{response.usage.completion_tokens} output tokens")
         return {"messages": state["messages"] + [reply], "step": step, "unit_step": unit_step,
+                "signature_fallback": fallback,
                 "model_name": getattr(response, "model", None) or state["model_name"],
                 "stalls": 0 if reply.get("tool_calls") else state["stalls"]}
 
@@ -205,18 +270,23 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
             result = "not finished: total step limit reached"
         else:
             result = f"not finished: step limit for one file reached ({steps_per_file})"
+        if retry_error := notes.pop("retry_error", None):
+            result += f" (retry triggered by {retry_error})"
         status = {**state["status"], path: result}
         names = sorted({k.split(":")[1] for k in state["skills_loaded"]})
         used = {**state["skills_by_file"], path: names}
         index = state["index"] + 1
         out_of_total = state["step"] >= max_steps
-        if out_of_total:
+        if state["done"]:
+            for rest in state["files"][index:]:
+                status[rest] = "not reviewed: rate limit"
+        elif out_of_total:
             for rest in state["files"][index:]:
                 status[rest] = "not reviewed: total step limit reached"
         n = sum(1 for f in state["findings"] if f["path"] == path)
         log(f"   -> {path}: {result}, {n} finding(s)")
         return {"status": status, "skills_by_file": used, "index": index,
-                "done": index >= len(state["files"]) or out_of_total}
+                "done": state["done"] or index >= len(state["files"]) or out_of_total}
 
     def after_model(state: State):
         if state["file_done"]:

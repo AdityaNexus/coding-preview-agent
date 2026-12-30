@@ -89,16 +89,20 @@ def build(root: Path, files: list, skipped: dict, state: dict, seconds: float, e
         out.append("")
 
     out += ["## Run details", "",
+            f"provider: {state.get('provider', 'local')}",
             f"git commit: {state.get('commit', 'unknown')}",
             f"model: {state.get('model_name', 'unknown')}",
             f"temperature: {state.get('temperature', 'unknown')}",
             f"max-tokens: {state.get('max_tokens', 'unknown')}",
+            f"preload-skills: {'on' if state.get('preload_skills') else 'off'}",
             f"per-page: {'on' if state.get('per_page') else 'off'}",
             f"steps-per-file: {state.get('steps_per_file', 12)}",
             f"Model steps: {state['step']}",
             f"Skills used: {', '.join(sorted(skill_use)) or 'none'}",
             f"Duration: {seconds:.0f} s",
             f"Generated: {datetime.now():%Y-%m-%d %H:%M}", ""]
+    if state.get("provider") == "gemini":
+        out.insert(-1, f"thought-signature fallback used: {'yes' if state.get('signature_fallback') else 'no'}")
     md = "\n".join(out)
 
     data = {"root": str(root), "generated": datetime.now().isoformat(timespec="seconds"),

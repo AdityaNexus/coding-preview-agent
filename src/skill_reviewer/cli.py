@@ -5,8 +5,9 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
-from openai import APIConnectionError, APIStatusError, OpenAI
+from types import SimpleNamespace
+from openai import APIConnectionError, APIStatusError
+from .providers import get_provider
 
 from . import report, tools
 from .agents import build_graph, initial_state
@@ -18,7 +19,7 @@ SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Review the code in a folder (or one file) with a local LLM")
+    p = argparse.ArgumentParser(description="Review the code in a folder (or one file) with an LLM")
     p.add_argument("path", nargs="?", default=".", help="folder or file to review")
     p.add_argument("--server", default="http://127.0.0.1:8080")
     p.add_argument("--budget", type=int, default=6000, help="message tokens before compaction")
@@ -32,7 +33,23 @@ def main() -> None:
     p.add_argument("--out", help="folder for the report and traces (default: the reviewed folder)")
     p.add_argument("--temperature", type=float, default=0.1, help="sampling temperature (Nanbeige card: 0.6)")
     p.add_argument("--per-page", action="store_true", help="ask for findings after each page")
+    p.add_argument("--provider", choices=("local", "gemini"), default="local")
+    p.add_argument("--model", help="model name (required for Gemini)")
+    p.add_argument("--max-requests", type=int, help="model request cap (Gemini default: 60)")
+    p.add_argument("--preload-skills", action="store_true", help="preload matching language skills")
+    p.add_argument("--min-interval", type=float, default=0, metavar="SECONDS", help="minimum gap between model requests")
     args = p.parse_args()
+    if not 0 <= args.min_interval < float("inf"):
+        p.error("--min-interval must be finite and non-negative")
+    remote = args.provider == "gemini"
+    if remote and not (args.model or "").strip():
+        p.error("--model is required for Gemini")
+    if remote and args.max_requests is None:
+        args.max_requests = 60
+    if args.max_requests is not None and args.max_requests < 1:
+        p.error("--max-requests must be positive")
+    client, default_model, params = get_provider(args.provider, args.server)
+    model = args.model or default_model
     tools.PER_PAGE = args.per_page
 
     target = Path(args.path)
@@ -58,11 +75,11 @@ def main() -> None:
     shutil.rmtree(trace_dir, ignore_errors=True)
     trace_dir.mkdir()
 
-    # trust_env=False: never send localhost traffic through a system proxy
-    client = OpenAI(base_url=args.server.rstrip("/") + "/v1", api_key="local",
-                    timeout=600, max_retries=0, http_client=httpx.Client(trust_env=False))
-    graph = build_graph(client, Toolbox(root, skills), skills, TokenCounter(args.server), trace_dir,
-                        args.budget, args.max_steps, args.steps_per_file,
+    counter = SimpleNamespace(count=lambda messages: len(str(messages)) // 4) if remote else TokenCounter(args.server)
+    graph = build_graph(client, Toolbox(root, skills), skills, counter, trace_dir,
+                        args.budget, min(args.max_steps, args.max_requests or args.max_steps), args.steps_per_file,
+                        model=model, request_params=params,
+                        preload_skills=args.preload_skills, min_interval=args.min_interval,
                         max_tokens=args.max_tokens, temperature=args.temperature)
 
     state, error, started = initial_state(files), "", time.time()
@@ -72,12 +89,21 @@ def main() -> None:
         for state in graph.stream(state, {"recursion_limit": limit}, stream_mode="values"):
             pass
     except APIConnectionError:
-        error = f"cannot reach llama-server at {args.server}"
+        error = "cannot reach Gemini" if remote else f"cannot reach llama-server at {args.server}"
     except APIStatusError as e:
         error = f"server error: {e.message}"
     except KeyboardInterrupt:
         error = "stopped by the user"
 
+    if not error and args.max_requests and state["step"] >= args.max_requests:
+        if any("total step limit" in s for s in state["status"].values()):
+            error = f"max-requests reached ({args.max_requests})"
+    if state["unit_result"] == "stopped: rate limit":
+        error = state["unit_result"]
+    state["preload_skills"] = args.preload_skills
+    state["provider"] = args.provider
+    if state["model_name"] == "unknown":
+        state["model_name"] = model
     path = out_dir / "review_report.md"
     try:
         commit = subprocess.check_output(
