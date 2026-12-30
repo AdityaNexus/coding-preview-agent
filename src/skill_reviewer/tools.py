@@ -213,10 +213,11 @@ def render_page(path: str, lines: list[str], start: int) -> tuple[str, int]:
         shown.append(row)
         total += len(row) + 1
     end = start + len(shown) - 1
+    prompt = f"Report bugs in lines {start}-{end} now with add_finding."
     if end >= len(lines):
-        note = "[end of file]"
+        note = f"[end of file] {prompt} When none remain and all pages are read, call finish."
     else:
-        note = f"[{len(lines) - end} more lines: call read_file with start_line={end + 1}]"
+        note = f"{prompt} When none remain, call read_file with start_line={end + 1}."
     return f"FILE {path} lines {start}-{end}\n" + "\n".join(shown) + f"\n{note}", end
 
 
