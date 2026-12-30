@@ -3,6 +3,7 @@
 The model never touches your disk. It only produces text asking for a tool;
 this file decides what actually happens.
 """
+import ast
 import fnmatch
 import json
 import os
@@ -17,6 +18,7 @@ from .skills import available
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", "env", "dist", "build", "target", "site-packages"}
 CODE_EXT = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".cpp", ".h", ".go", ".rs"}
 MAX_BYTES = 200_000   # bigger files are skipped (and listed in the report)
+PER_PAGE = False
 PAGE = 40            # max lines per page
 PAGE_CHARS = 6000     # max characters per page (about 1500-2000 tokens): a hard limit on context growth
 MAX_SHOWN = 240       # long lines are cut when shown to the model
@@ -214,7 +216,10 @@ def render_page(path: str, lines: list[str], start: int) -> tuple[str, int]:
         total += len(row) + 1
     end = start + len(shown) - 1
     prompt = f"Report bugs in lines {start}-{end} now with add_finding."
-    if end >= len(lines):
+    if not PER_PAGE:
+        note = ("[end of file]" if end >= len(lines) else
+                f"[{len(lines) - end} more lines: call read_file with start_line={end + 1}]")
+    elif end >= len(lines):
         note = f"[end of file] {prompt} When none remain and all pages are read, call finish."
     else:
         note = f"{prompt} When none remain, call read_file with start_line={end + 1}."
@@ -310,10 +315,21 @@ class Toolbox:
                         "Call add_finding again with the right line number.")
             note = f" (line number corrected from {line} to {hits[0]})"
             line = hits[0]
-        if any(f["path"] == cur and f["line"] == line for f in state["findings"]):
-            return f"ERROR: already recorded a finding at {cur}:{line}"
-        state["findings"].append({"path": cur, "line": line, "severity": severity, "issue": issue,
-                                  "fix": fix, "code": lines[line - 1].strip()})
+        if any(f["path"] == cur and f["line"] == line and f["issue"] == issue
+               for group in (state["findings"], state.get("rejected", [])) for f in group):
+            return f"ERROR: already recorded this issue at {cur}:{line}"
+        finding = {"path": cur, "line": line, "severity": severity, "issue": issue,
+                   "fix": fix, "code": lines[line - 1].strip()}
+        if cur.lower().endswith(".py") and re.search(r"\bsyntax\b", issue, re.IGNORECASE):
+            try:
+                ast.parse("\n".join(lines), filename=cur)
+            except Exception:
+                pass  # A failed parse cannot disprove the claim.
+            else:
+                finding["status"] = "rejected: the file parses"
+                state.setdefault("rejected", []).append(finding)
+                return finding["status"]
+        state["findings"].append(finding)
         return f"Saved finding #{len(state['findings'])}.{note}"
 
     def tool_finish(self, state):

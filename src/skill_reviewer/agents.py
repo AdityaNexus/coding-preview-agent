@@ -26,6 +26,7 @@ class State(TypedDict):
     files: list          # every file to review, in order
     index: int           # which file we are on
     messages: list       # the model's context: THIS file only
+    rejected: list
     findings: list       # all findings, all files (outside the model's context)
     skills_loaded: list  # skills loaded for this file
     skills_by_file: dict
@@ -44,7 +45,7 @@ class State(TypedDict):
 
 
 def initial_state(files: list[str]) -> State:
-    return State(files=files, index=0, messages=[], findings=[], skills_loaded=[],
+    return State(files=files, index=0, messages=[], findings=[], rejected=[], skills_loaded=[],
                  skills_by_file={}, read_upto=0, status={}, summary={}, file_done=False,
                  unit_result="", step=0, unit_step=0, stalls=0, err_streak=0, fail_counts={},
                  challenged=False, done=False)

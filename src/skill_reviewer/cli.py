@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 from openai import APIConnectionError, APIStatusError, OpenAI
 
-from . import report
+from . import report, tools
 from .agents import build_graph, initial_state
 from .context import TokenCounter
 from .skills import discover
@@ -30,7 +30,9 @@ def main() -> None:
     p.add_argument("--max-files", type=int, help="review only the first N files")
     p.add_argument("--out", help="folder for the report and traces (default: the reviewed folder)")
     p.add_argument("--temperature", type=float, default=0.1, help="sampling temperature (Nanbeige card: 0.6)")
+    p.add_argument("--per-page", action="store_true", help="ask for findings after each page")
     args = p.parse_args()
+    tools.PER_PAGE = args.per_page
 
     target = Path(args.path)
     if not target.exists():
@@ -76,6 +78,7 @@ def main() -> None:
         error = "stopped by the user"
 
     path = out_dir / "review_report.md"
+    state = dict(state, per_page=args.per_page, steps_per_file=args.steps_per_file)
     data = report.write(path, root, files, skipped, state, time.time() - started, error)
     counts = {s: sum(1 for f in data["findings"] if f["severity"] == s) for s in report.SEVERITIES}
     reviewed = sum(1 for f in data["files"] if f["status"].startswith("reviewed"))

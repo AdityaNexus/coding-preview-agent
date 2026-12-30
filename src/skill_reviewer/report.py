@@ -76,6 +76,12 @@ def build(root: Path, files: list, skipped: dict, state: dict, seconds: float, e
                     f"- **Issue:** {f['issue']}", f"- **Fix:** {f['fix']}", "",
                     context_block(root, f), ""]
 
+    rejected = state.get("rejected", [])
+    if rejected:
+        out += ["## Rejected claims", ""]
+        out += [f"- `{f['path']}:{f['line']}` {f['issue']} ({f['status']})" for f in rejected]
+        out.append("")
+
     if problems or skipped:
         out += ["## Not reviewed or skipped", ""]
         out += [f"- `{p}`: {r}" for p, r in problems.items()]
@@ -83,6 +89,8 @@ def build(root: Path, files: list, skipped: dict, state: dict, seconds: float, e
         out.append("")
 
     out += ["## Run details", "",
+            f"per-page: {'on' if state.get('per_page') else 'off'}",
+            f"steps-per-file: {state.get('steps_per_file', 12)}",
             f"Model steps: {state['step']}",
             f"Skills used: {', '.join(sorted(skill_use)) or 'none'}",
             f"Duration: {seconds:.0f} s",
@@ -94,7 +102,7 @@ def build(root: Path, files: list, skipped: dict, state: dict, seconds: float, e
             "complete": not problems and not error, "error": error,
             "files": [{"path": p, "status": status[p], "skills": state["skills_by_file"].get(p, []),
                        "findings": len(per_file[p])} for p in files],
-            "skipped": skipped, "findings": findings}
+            "skipped": skipped, "findings": findings, "rejected": rejected}
     return md, data
 
 
