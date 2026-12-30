@@ -1,5 +1,6 @@
 import argparse
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -78,7 +79,15 @@ def main() -> None:
         error = "stopped by the user"
 
     path = out_dir / "review_report.md"
-    state = dict(state, per_page=args.per_page, steps_per_file=args.steps_per_file)
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+            stderr=subprocess.DEVNULL, text=True, timeout=3,
+        ).strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        commit = "unknown"
+    state = dict(state, per_page=args.per_page, steps_per_file=args.steps_per_file,
+                 commit=commit, temperature=args.temperature, max_tokens=args.max_tokens)
     data = report.write(path, root, files, skipped, state, time.time() - started, error)
     counts = {s: sum(1 for f in data["findings"] if f["severity"] == s) for s in report.SEVERITIES}
     reviewed = sum(1 for f in data["files"] if f["status"].startswith("reviewed"))

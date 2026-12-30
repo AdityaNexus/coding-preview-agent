@@ -26,6 +26,7 @@ class State(TypedDict):
     files: list          # every file to review, in order
     index: int           # which file we are on
     messages: list       # the model's context: THIS file only
+    model_name: str
     rejected: list
     findings: list       # all findings, all files (outside the model's context)
     skills_loaded: list  # skills loaded for this file
@@ -45,7 +46,7 @@ class State(TypedDict):
 
 
 def initial_state(files: list[str]) -> State:
-    return State(files=files, index=0, messages=[], findings=[], rejected=[], skills_loaded=[],
+    return State(model_name="unknown", files=files, index=0, messages=[], findings=[], rejected=[], skills_loaded=[],
                  skills_by_file={}, read_upto=0, status={}, summary={}, file_done=False,
                  unit_result="", step=0, unit_step=0, stalls=0, err_streak=0, fail_counts={},
                  challenged=False, done=False)
@@ -127,6 +128,7 @@ def build_graph(client, toolbox: Toolbox, skills: dict, counter: TokenCounter, t
             log(f"   server counted: {response.usage.prompt_tokens} prompt, "
                 f"{response.usage.completion_tokens} output tokens")
         return {"messages": state["messages"] + [reply], "step": step, "unit_step": unit_step,
+                "model_name": getattr(response, "model", None) or state["model_name"],
                 "stalls": 0 if reply.get("tool_calls") else state["stalls"]}
 
     def tools_node(state: State):
